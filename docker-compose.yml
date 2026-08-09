@@ -1,0 +1,74 @@
+services:
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.0.7
+    command: start-dev --import-realm
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+    volumes:
+      - ./infra/keycloak:/opt/keycloak/data/import:ro
+    ports: ["8080:8080"]
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/localhost/9000; echo -e 'GET /health/ready HTTP/1.1\r\nhost: localhost\r\nConnection: close\r\n\r\n' >&3; grep -q 'UP' <&3"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+  opa:
+    image: openpolicyagent/opa:0.68.0-static
+    command: run --server --addr=0.0.0.0:8181 /policies
+    volumes: ["./infra/opa/policies:/policies:ro"]
+    ports: ["8181:8181"]
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: platform_admin
+      POSTGRES_PASSWORD: platform_admin_password
+      POSTGRES_DB: platform
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    ports: ["5432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U platform_admin -d platform"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  jaeger:
+    image: jaegertracing/all-in-one:1.57
+    ports: ["16686:16686", "4317:4317"]
+  gateway:
+    build: { context: ., dockerfile: src/Gateway/Dockerfile }
+    environment:
+      Auth__Authority: http://keycloak:8080/realms/zero-trust-demo
+      Auth__ValidIssuer: http://localhost:8080/realms/zero-trust-demo
+      Services__Order: http://order-api:8080
+    ports: ["8088:8080"]
+    depends_on: { order-api: { condition: service_started } }
+  order-api:
+    build: { context: ., dockerfile: src/OrderApi/Dockerfile }
+    environment:
+      Auth__Authority: http://keycloak:8080/realms/zero-trust-demo
+      Auth__ValidIssuer: http://localhost:8080/realms/zero-trust-demo
+      Opa__Url: http://opa:8181
+      Keycloak__TokenUrl: http://keycloak:8080/realms/zero-trust-demo/protocol/openid-connect/token
+      Keycloak__ClientId: order-api
+      Keycloak__ClientSecret: order-api-secret
+      Services__Inventory: http://inventory-api:8080
+      Services__Payment: http://payment-api:8080
+      ConnectionStrings__Orders: Host=postgres;Database=orders;Username=order_user;Password=order_password
+    depends_on: { opa: { condition: service_started }, postgres: { condition: service_healthy } }
+  inventory-api:
+    build: { context: ., dockerfile: src/InventoryApi/Dockerfile }
+    environment:
+      Auth__Authority: http://keycloak:8080/realms/zero-trust-demo
+      Auth__ValidIssuer: http://localhost:8080/realms/zero-trust-demo
+      Opa__Url: http://opa:8181
+      ConnectionStrings__Inventory: Host=postgres;Database=inventory;Username=inventory_user;Password=inventory_password
+    depends_on: { opa: { condition: service_started }, postgres: { condition: service_healthy } }
+  payment-api:
+    build: { context: ., dockerfile: src/PaymentApi/Dockerfile }
+    environment:
+      Auth__Authority: http://keycloak:8080/realms/zero-trust-demo
+      Auth__ValidIssuer: http://localhost:8080/realms/zero-trust-demo
+      Opa__Url: http://opa:8181
+      ConnectionStrings__Payments: Host=postgres;Database=payments;Username=payment_user;Password=payment_password
+    depends_on: { opa: { condition: service_started }, postgres: { condition: service_healthy } }
+volumes: { pgdata: {} }
